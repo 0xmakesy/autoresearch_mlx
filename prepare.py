@@ -15,13 +15,17 @@ import time
 import math
 import argparse
 import pickle
+import subprocess
+import re
 from multiprocessing import Pool
 
 import requests
 import pyarrow.parquet as pq
 import rustbpe
 import tiktoken
-import torch
+import numpy as np
+import mlx.core as mx
+import mlx.nn as nn
 
 # ---------------------------------------------------------------------------
 # Constants (fixed, do not modify)
@@ -49,6 +53,32 @@ SPLIT_PATTERN = r"""'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}{1,2}| 
 
 SPECIAL_TOKENS = [f"<|reserved_{i}|>" for i in range(4)]
 BOS_TOKEN = "<|reserved_0|>"
+
+# ---------------------------------------------------------------------------
+# Apple Silicon detection
+# ---------------------------------------------------------------------------
+
+CHIP_TFLOPS = {
+    "M1 Max": 6.1, "M2 Max": 6.1, "M3 Max": 4.6, "M4 Max": 4.6,
+    "M1 Ultra": 12.2, "M2 Ultra": 12.2, "M3 Ultra": 9.2, "M4 Ultra": 9.2,
+}
+
+
+def detect_apple_silicon():
+    """Detect chip model and memory."""
+    try:
+        result = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True)
+        chip = result.stdout.strip()
+        result = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True)
+        mem_gb = int(result.stdout.strip()) / (1024**3)
+        result = subprocess.run(["system_profiler", "SPDisplaysDataType"], capture_output=True, text=True)
+        gpu_cores = None
+        for line in result.stdout.split("\n"):
+            if "Total Number of Cores" in line:
+                gpu_cores = int(re.search(r"(\d+)", line).group(1))
+        return {"chip": chip, "memory_gb": mem_gb, "gpu_cores": gpu_cores}
+    except Exception:
+        return {"chip": "Unknown Apple Silicon", "memory_gb": 0, "gpu_cores": None}
 
 # ---------------------------------------------------------------------------
 # Data download
@@ -141,7 +171,7 @@ def text_iterator(max_chars=1_000_000_000, doc_cap=10_000):
 def train_tokenizer():
     """Train BPE tokenizer using rustbpe, save as tiktoken pickle."""
     tokenizer_pkl = os.path.join(TOKENIZER_DIR, "tokenizer.pkl")
-    token_bytes_path = os.path.join(TOKENIZER_DIR, "token_bytes.pt")
+    token_bytes_path = os.path.join(TOKENIZER_DIR, "token_bytes.npy")
 
     if os.path.exists(tokenizer_pkl) and os.path.exists(token_bytes_path):
         print(f"Tokenizer: already trained at {TOKENIZER_DIR}")
@@ -191,8 +221,8 @@ def train_tokenizer():
             token_bytes_list.append(0)
         else:
             token_bytes_list.append(len(token_str.encode("utf-8")))
-    token_bytes_tensor = torch.tensor(token_bytes_list, dtype=torch.int32)
-    torch.save(token_bytes_tensor, token_bytes_path)
+    token_bytes_arr = np.array(token_bytes_list, dtype=np.int32)
+    np.save(token_bytes_path, token_bytes_arr)
     print(f"Tokenizer: saved token_bytes to {token_bytes_path}")
 
     # Sanity check
@@ -245,10 +275,60 @@ class Tokenizer:
         return self.enc.decode(ids)
 
 
-def get_token_bytes(device="cpu"):
-    path = os.path.join(TOKENIZER_DIR, "token_bytes.pt")
-    with open(path, "rb") as f:
-        return torch.load(f, map_location=device)
+def get_token_bytes():
+    """Load token byte-lengths as an mx.array for BPB evaluation."""
+    path = os.path.join(TOKENIZER_DIR, "token_bytes.npy")
+    return mx.array(np.load(path))
+
+
+# Module-level data arrays, populated by load_split_data()
+train_data = None
+val_data = None
+
+
+def load_split_data(tokenizer, max_tokens=10_000_000):
+    """Load and tokenize data into module-level train_data / val_data numpy arrays."""
+    global train_data, val_data
+    if train_data is not None and val_data is not None:
+        return
+
+    parquet_paths = list_parquet_files()
+    val_path = os.path.join(DATA_DIR, VAL_FILENAME)
+    train_paths = [p for p in parquet_paths if p != val_path]
+
+    bos = tokenizer.get_bos_token_id()
+
+    def _load_split(paths, max_tok):
+        all_tokens = []
+        n = 0
+        for filepath in paths:
+            pf = pq.ParquetFile(filepath)
+            for rg_idx in range(pf.num_row_groups):
+                rg = pf.read_row_group(rg_idx)
+                texts = rg.column("text").to_pylist()
+                token_lists = tokenizer.encode(texts, prepend=bos)
+                for tl in token_lists:
+                    all_tokens.extend(tl)
+                    n += len(tl)
+                    if n >= max_tok:
+                        return np.array(all_tokens[:max_tok], dtype=np.int32)
+        return np.array(all_tokens, dtype=np.int32)
+
+    train_data = _load_split(train_paths, max_tokens)
+    val_data = _load_split([val_path], max_tokens)
+
+
+def get_batch(split, batch_size, seq_len):
+    """Return (x, y) as mx.array from pre-loaded data. No .to() needed -- unified memory."""
+    if train_data is None:
+        tokenizer = Tokenizer.from_directory()
+        load_split_data(tokenizer)
+    data = train_data if split == "train" else val_data
+    n = len(data) - seq_len - 1
+    indices = np.random.randint(0, n, size=(batch_size,))
+    x = mx.array(np.stack([data[i:i+seq_len] for i in indices]))
+    y = mx.array(np.stack([data[i+1:i+1+seq_len] for i in indices]))
+    return x, y
 
 
 def _document_batches(split, tokenizer_batch_size=128):
@@ -278,6 +358,8 @@ def make_dataloader(tokenizer, B, T, split, buffer_size=1000):
     Every row starts with BOS. Documents packed using best-fit to minimize cropping.
     When no document fits remaining space, crops shortest doc to fill exactly.
     100% utilization (no padding).
+
+    Yields (x_batch, y_batch, num_tokens) where x_batch and y_batch are mx.arrays.
     """
     assert split in ["train", "val"]
     row_capacity = T + 1
@@ -292,14 +374,8 @@ def make_dataloader(tokenizer, B, T, split, buffer_size=1000):
         token_lists = tokenizer.encode(doc_batch, prepend=bos_token)
         doc_buffer.extend(token_lists)
 
-    # Pre-allocate buffers: [inputs (B*T) | targets (B*T)]
-    row_buffer = torch.empty((B, row_capacity), dtype=torch.long)
-    cpu_buffer = torch.empty(2 * B * T, dtype=torch.long, pin_memory=True)
-    gpu_buffer = torch.empty(2 * B * T, dtype=torch.long, device="cuda")
-    cpu_inputs = cpu_buffer[:B * T].view(B, T)
-    cpu_targets = cpu_buffer[B * T:].view(B, T)
-    inputs = gpu_buffer[:B * T].view(B, T)
-    targets = gpu_buffer[B * T:].view(B, T)
+    # Pre-allocate numpy buffer for packing rows
+    row_buffer = np.empty((B, row_capacity), dtype=np.int32)
 
     while True:
         for row_idx in range(B):
@@ -321,25 +397,24 @@ def make_dataloader(tokenizer, B, T, split, buffer_size=1000):
 
                 if best_idx >= 0:
                     doc = doc_buffer.pop(best_idx)
-                    row_buffer[row_idx, pos:pos + len(doc)] = torch.tensor(doc, dtype=torch.long)
+                    row_buffer[row_idx, pos:pos + len(doc)] = np.array(doc, dtype=np.int32)
                     pos += len(doc)
                 else:
-                    # No doc fits — crop shortest to fill remaining
+                    # No doc fits -- crop shortest to fill remaining
                     shortest_idx = min(range(len(doc_buffer)), key=lambda i: len(doc_buffer[i]))
                     doc = doc_buffer.pop(shortest_idx)
-                    row_buffer[row_idx, pos:pos + remaining] = torch.tensor(doc[:remaining], dtype=torch.long)
+                    row_buffer[row_idx, pos:pos + remaining] = np.array(doc[:remaining], dtype=np.int32)
                     pos += remaining
 
-        cpu_inputs.copy_(row_buffer[:, :-1])
-        cpu_targets.copy_(row_buffer[:, 1:])
-        gpu_buffer.copy_(cpu_buffer, non_blocking=True)
-        yield inputs, targets, epoch
+        x_batch = mx.array(row_buffer[:, :-1])
+        y_batch = mx.array(row_buffer[:, 1:])
+        num_tokens = B * T
+        yield x_batch, y_batch, num_tokens
 
 # ---------------------------------------------------------------------------
-# Evaluation (DO NOT CHANGE — this is the fixed metric)
+# Evaluation (DO NOT CHANGE -- this is the fixed metric)
 # ---------------------------------------------------------------------------
 
-@torch.no_grad()
 def evaluate_bpb(model, tokenizer, batch_size):
     """
     Bits per byte (BPB): vocab size-independent evaluation metric.
@@ -348,20 +423,51 @@ def evaluate_bpb(model, tokenizer, batch_size):
     are excluded from both sums.
     Uses fixed MAX_SEQ_LEN so results are comparable across configs.
     """
-    token_bytes = get_token_bytes(device="cuda")
+    token_bytes = get_token_bytes()
     val_loader = make_dataloader(tokenizer, batch_size, MAX_SEQ_LEN, "val")
-    steps = EVAL_TOKENS // (batch_size * MAX_SEQ_LEN)
     total_nats = 0.0
     total_bytes = 0
-    for _ in range(steps):
-        x, y, _ = next(val_loader)
-        loss_flat = model(x, y, reduction='none').view(-1)
-        y_flat = y.view(-1)
-        nbytes = token_bytes[y_flat]
-        mask = nbytes > 0
-        total_nats += (loss_flat * mask).sum().item()
-        total_bytes += nbytes.sum().item()
-    return total_nats / (math.log(2) * total_bytes)
+    tokens_evaluated = 0
+
+    for x_batch, y_batch, num_tokens in val_loader:
+        logits = model(x_batch)
+        # Per-token cross entropy in nats
+        per_token_loss = nn.losses.cross_entropy(logits, y_batch, reduction='none')
+
+        # Get byte lengths for target tokens
+        byte_lens = token_bytes[y_batch]
+        # Only count tokens with byte_length > 0 (skip special tokens)
+        mask = byte_lens > 0
+
+        batch_nats = (per_token_loss * mask).sum()
+        batch_bytes = byte_lens.sum()
+        mx.eval(batch_nats, batch_bytes)
+
+        total_nats += batch_nats.item()
+        total_bytes += batch_bytes.item()
+        tokens_evaluated += num_tokens
+
+        if tokens_evaluated >= EVAL_TOKENS:
+            break
+
+    bpb = total_nats / (math.log(2) * total_bytes)
+    return bpb
+
+# ---------------------------------------------------------------------------
+# Text generation
+# ---------------------------------------------------------------------------
+
+def generate(model, tokenizer, prompt_tokens, max_new_tokens=200, temperature=0.8, seq_len=1024):
+    """Generate text from a prompt for qualitative inspection."""
+    tokens = mx.array([prompt_tokens])
+    for _ in range(max_new_tokens):
+        logits = model(tokens[:, -seq_len:])
+        next_logits = logits[:, -1, :] / temperature
+        probs = mx.softmax(next_logits, axis=-1)
+        next_token = mx.random.categorical(mx.log(probs))
+        tokens = mx.concatenate([tokens, next_token[:, None]], axis=1)
+        mx.eval(tokens)
+    return tokens[0].tolist()
 
 # ---------------------------------------------------------------------------
 # Main
@@ -375,6 +481,9 @@ if __name__ == "__main__":
 
     num_shards = MAX_SHARD if args.num_shards == -1 else args.num_shards
 
+    # Detect and display Apple Silicon info
+    hw_info = detect_apple_silicon()
+    print(f"Hardware: {hw_info['chip']}, {hw_info['memory_gb']:.0f} GB, {hw_info['gpu_cores']} GPU cores")
     print(f"Cache directory: {CACHE_DIR}")
     print()
 
